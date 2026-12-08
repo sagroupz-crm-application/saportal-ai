@@ -47,12 +47,15 @@ func (h *Handler) Ask(w http.ResponseWriter, r *http.Request) {
 		`INSERT INTO ai_query_logs (org_id, user_id, question, intent) VALUES ($1,$2,$3,$4)`,
 		p.OrgID, p.UserID, q, intent)
 
-	services.JSON(w, http.StatusOK, map[string]any{
-		"data": map[string]any{
-			"intent": intent, "question": q, "answer": answer,
-			"answered_at": time.Now().UTC(),
-		},
-	})
+	data := map[string]any{
+		"intent": intent, "question": q, "answer": answer,
+		"answered_at": time.Now().UTC(),
+	}
+	if action := h.actionFor(r, intent, p); action != nil {
+		data["action"] = action
+	}
+
+	services.JSON(w, http.StatusOK, map[string]any{"data": data})
 }
 
 func matchIntent(q string) string {
@@ -72,6 +75,8 @@ func matchIntent(q string) string {
 		return "my_attendance"
 	case has("top ", "biggest deal", "largest deal"):
 		return "top_opportunities"
+	case (has("apply", "request", "book", "want", "need", "raise", "file") && strings.Contains(s, "leave")) || has("apply for leave", "leave application"):
+		return "apply_leave"
 	case has("expense", "claim", "reimburs", "travel bill"):
 		return "expenses_summary"
 	case has("target", "quota", "goal"):
@@ -112,6 +117,8 @@ func (h *Handler) answer(r *http.Request, intent string, p services.Principal) (
 	switch intent {
 	case "my_attendance":
 		feature, menu = "attendance", "attendance"
+	case "apply_leave":
+		feature, menu = "leaves", "leaves"
 	case "expenses_summary":
 		feature, menu = "claims", "claims"
 	default:
@@ -193,6 +200,9 @@ func (h *Handler) answer(r *http.Request, intent string, p services.Principal) (
 		}
 		return fmt.Sprintf("Your attendance this month:\n• Days logged: %d\n• Office: %d | WFH: %d | Site visit: %d | OD: %d\n• Pending approvals: %d",
 			days, office, wfh, site, od, pending), nil
+
+	case "apply_leave":
+		return "Fill in the quick leave form below — it submits straight to the leave workflow with the same validations and approvals as the Leaves screen.", nil
 
 	case "top_opportunities":
 		rows, err := h.DB.Query(r.Context(), salesScopeCTE+`
@@ -334,4 +344,40 @@ func plural(n int, one, many string) string {
 		return one
 	}
 	return many
+}
+
+// actionFor maps an intent to a structured follow-up the chat widget renders:
+// a mini-form submitted through the real API, or a deep-link into a screen.
+// Nil means the intent is text-only. Access checks mirror answer().
+func (h *Handler) actionFor(r *http.Request, intent string, p services.Principal) map[string]any {
+	switch intent {
+	case "apply_leave":
+		access, err := h.loadAccess(r, p)
+		if err != nil || !access.allowed(p, "leaves", "leaves") {
+			return nil
+		}
+		return map[string]any{
+			"type":            "form",
+			"title":           "Apply for leave",
+			"endpoint":        "/api/v1/leaves/requests",
+			"method":          "POST",
+			"success_message": "Leave request submitted for approval.",
+			"fields": []map[string]any{
+				{"name": "leave_type_id", "label": "Leave type", "type": "select", "options_endpoint": "/api/v1/leaves/types", "option_label": "name", "option_value": "id", "required": true},
+				{"name": "from_day", "label": "From date", "type": "date", "required": true},
+				{"name": "to_day", "label": "To date", "type": "date", "required": true},
+				{"name": "session", "label": "Session", "type": "select", "required": true, "options": []map[string]string{
+					{"value": "full", "label": "Full day"},
+					{"value": "first_half", "label": "First half"},
+					{"value": "second_half", "label": "Second half"},
+				}},
+				{"name": "reason", "label": "Reason", "type": "textarea"},
+			},
+		}
+	case "my_attendance":
+		return map[string]any{"type": "open", "label": "Open attendance", "href": "/attendance"}
+	case "expenses_summary":
+		return map[string]any{"type": "open", "label": "Open expense claims", "href": "/claims"}
+	}
+	return nil
 }
