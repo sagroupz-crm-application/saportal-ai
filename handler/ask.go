@@ -14,19 +14,36 @@ import (
 )
 
 const maxQuestionRunes = 500
+const maxImportRows = 2000
 
-// Ask handles POST /api/v1/ai/ask { "question": "..." }.
+// chatAttachment is a file the user attached to a chat message. Excel price
+// lists are parsed client-side and arrive as import_rows; images arrive as an
+// uploaded blob file_key (via the announcements image uploader).
+type chatAttachment struct {
+	Name        string `json:"name"`
+	ContentType string `json:"content_type"`
+	SizeBytes   int64  `json:"size_bytes"`
+	FileKey     string `json:"file_key"`
+}
+
+// Ask handles POST /api/v1/ai/ask. Besides read-only questions it accepts chat
+// attachments: pre-parsed price-list rows (import intent) and uploaded images
+// (attached to an announcement). Write intents return a permission-gated
+// "execute" action the UI confirms and then runs through the gateway with the
+// caller's own session, so the target service's role checks stay in force.
 func (h *Handler) Ask(w http.ResponseWriter, r *http.Request) {
 	p, _ := services.FromContext(r.Context())
 	var req struct {
-		Question string `json:"question"`
+		Question    string           `json:"question"`
+		Attachments []chatAttachment `json:"attachments"`
+		ImportRows  []map[string]any `json:"import_rows"`
 	}
 	if err := services.Decode(r, &req); err != nil {
 		services.Error(w, r, err)
 		return
 	}
 	q := strings.TrimSpace(req.Question)
-	if q == "" {
+	if q == "" && len(req.ImportRows) == 0 && len(req.Attachments) == 0 {
 		services.Error(w, r, services.BadRequest("question is required"))
 		return
 	}
@@ -34,9 +51,24 @@ func (h *Handler) Ask(w http.ResponseWriter, r *http.Request) {
 		services.Error(w, r, services.BadRequest("question must be 500 characters or fewer"))
 		return
 	}
+	if len(req.Attachments) > 5 {
+		services.Error(w, r, services.BadRequest("at most 5 attachments are allowed per message"))
+		return
+	}
+	if len(req.ImportRows) > maxImportRows {
+		services.Error(w, r, services.BadRequest(fmt.Sprintf("at most %d import rows are allowed per message", maxImportRows)))
+		return
+	}
 
-	intent := matchIntent(q)
-	answer, err := h.answer(r, intent, p)
+	intent := matchIntent(q, len(req.ImportRows))
+	actx := actionContext{question: q, importRowCount: len(req.ImportRows)}
+	for _, a := range req.Attachments {
+		if a.FileKey != "" && strings.HasPrefix(strings.ToLower(a.ContentType), "image/") {
+			actx.imageKey = a.FileKey
+			actx.imageName = a.Name
+		}
+	}
+	answer, err := h.answer(r, intent, p, actx)
 	if err != nil {
 		services.Error(w, r, err)
 		return
@@ -51,14 +83,14 @@ func (h *Handler) Ask(w http.ResponseWriter, r *http.Request) {
 		"intent": intent, "question": q, "answer": answer,
 		"answered_at": time.Now().UTC(),
 	}
-	if action := h.actionFor(r, intent, p); action != nil {
+	if action := h.actionFor(r, intent, p, actx); action != nil {
 		data["action"] = action
 	}
 
 	services.JSON(w, http.StatusOK, map[string]any{"data": data})
 }
 
-func matchIntent(q string) string {
+func matchIntent(q string, importRowCount int) string {
 	s := strings.ToLower(q)
 	has := func(words ...string) bool {
 		for _, word := range words {
@@ -67,6 +99,13 @@ func matchIntent(q string) string {
 			}
 		}
 		return false
+	}
+	if importRowCount > 0 || (has("import", "upload") && has("price list", "pricelist", "price sheet", "product")) {
+		return "import_products"
+	}
+	if has("announcement", "announce", "broadcast", "circular") &&
+		(has("add", "create", "post", "publish", "share", "send", "put up", "make") || strings.Contains(s, "announce:") || strings.Contains(s, "announcement:")) {
+		return "create_announcement"
 	}
 	switch {
 	case strings.Contains(s, "approval") && (strings.Contains(s, "pending") || strings.Contains(s, "awaiting") || strings.Contains(s, "queue") || strings.Contains(s, "need")):
@@ -98,15 +137,18 @@ func money(v float64) string {
 	return fmt.Sprintf("₹%.0f", v)
 }
 
-func (h *Handler) answer(r *http.Request, intent string, p services.Principal) (string, error) {
+func (h *Handler) answer(r *http.Request, intent string, p services.Principal, actx actionContext) (string, error) {
 	if intent == "general" {
-		return "I can answer questions about your SA Portal data. Try asking:\n" +
+		return "I can answer questions about your SA Portal data — and I can also do things for you. Try:\n" +
 			"• “Show my sales pipeline” — opportunity counts and value by stage\n" +
 			"• “What is pending my approval?” — your actionable approval queue\n" +
 			"• “My attendance this month” — your check-in summary\n" +
 			"• “Top opportunities” — biggest open deals in your access scope\n" +
 			"• “Expenses this month” — claim and reimbursement status\n" +
-			"• “My target / quota” — targets vs closed amount", nil
+			"• “My target / quota” — targets vs closed amount\n" +
+			"• “Add announcement: <your message>” — posts a company notice after you confirm\n" +
+			"• “Import this price list” with the Excel file attached — imports products in bulk\n" +
+			"• “Apply for leave” — fill and submit the leave form right here", nil
 	}
 
 	access, err := h.loadAccess(r, p)
@@ -121,6 +163,10 @@ func (h *Handler) answer(r *http.Request, intent string, p services.Principal) (
 		feature, menu = "leaves", "leaves"
 	case "expenses_summary":
 		feature, menu = "claims", "claims"
+	case "create_announcement":
+		feature, menu = "", "announcements"
+	case "import_products":
+		feature, menu = "sales", "products"
 	default:
 		feature, menu = "sales", "opportunities"
 	}
@@ -130,7 +176,26 @@ func (h *Handler) answer(r *http.Request, intent string, p services.Principal) (
 			return "", services.Forbidden("no approval-enabled modules are available for your role or workspace")
 		}
 	} else if !access.allowed(p, feature, menu) {
-		return "", services.Forbidden("this information is not enabled for your role or workspace")
+		return "", services.Forbidden("this action is not enabled for your role or workspace")
+	}
+
+	if intent == "create_announcement" {
+		text := extractAnnouncementText(actx.question)
+		if text == "" {
+			return "", services.BadRequest("tell me the announcement text, e.g. “add announcement: welcome to the team”")
+		}
+		out := "I will post this announcement to the company feed — confirm below:\n\n“" + text + "”"
+		if actx.imageKey != "" {
+			out += "\n\nWith the attached image (" + actx.imageName + ")."
+		}
+		return out, nil
+	}
+
+	if intent == "import_products" {
+		if actx.importRowCount == 0 {
+			return "Attach the price-list Excel file and I will map its columns (segment, vertical, brand, sub-brand, code, description, stock, units, prices) and import every row. Rows are matched by item code, so re-importing updates prices instead of duplicating.", nil
+		}
+		return fmt.Sprintf("I parsed %d item row(s) from your Excel file. Confirm below and I will import them into the product master — existing item codes get updated, new ones are created.", actx.importRowCount), nil
 	}
 
 	scope, err := h.resolveDataScope(r, p, "", "", "")
@@ -346,10 +411,71 @@ func plural(n int, one, many string) string {
 	return many
 }
 
+// actionContext carries the parsed request context an action card needs:
+// the raw question (to recover the announcement text), an uploaded image
+// file_key, and the count of pre-parsed price-list rows.
+type actionContext struct {
+	question       string
+	imageKey       string
+	imageName      string
+	importRowCount int
+}
+
+// extractAnnouncementText removes the trigger phrase ("add announcement:",
+// "please post an announcement that …") and returns the notice body.
+func extractAnnouncementText(q string) string {
+	s := strings.TrimSpace(q)
+	lower := strings.ToLower(s)
+	cut := func(prefix string) (string, bool) {
+		if strings.HasPrefix(lower, prefix) {
+			return strings.TrimSpace(s[len(prefix):]), true
+		}
+		return s, false
+	}
+	for _, prefix := range []string{
+		"add an announcement:", "add announcement:", "announcement:", "announce:",
+		"post an announcement:", "post announcement:", "create an announcement:", "create announcement:",
+		"publish an announcement:", "publish announcement:", "broadcast:", "share an announcement:",
+	} {
+		if rest, ok := cut(prefix); ok {
+			return trimAnnouncement(rest)
+		}
+	}
+	// Inline phrasing: "post an announcement that the office is closed tomorrow".
+	for _, marker := range []string{"announcement that", "announce that", "announce "} {
+		if i := strings.Index(lower, marker); i >= 0 {
+			return trimAnnouncement(s[i+len(marker):])
+		}
+	}
+	return trimAnnouncement(s)
+}
+
+func trimAnnouncement(s string) string {
+	s = strings.TrimSpace(strings.Trim(strings.TrimSpace(s), "\"'"))
+	if i := strings.Index(s, " that "); i > 0 && i < 12 {
+		s = strings.TrimSpace(s[i+5:])
+	}
+	if len(s) > 1000 {
+		runes := []rune(s)
+		s = string(runes[:1000])
+	}
+	return s
+}
+
+func announcementTitle(text string) string {
+	runes := []rune(strings.TrimSpace(text))
+	if len(runes) <= 60 {
+		return string(runes)
+	}
+	return string(runes[:57]) + "…"
+}
+
 // actionFor maps an intent to a structured follow-up the chat widget renders:
-// a mini-form submitted through the real API, or a deep-link into a screen.
+// a mini-form submitted through the real API, a deep-link into a screen, or an
+// "execute" card the user confirms to run a write through the gateway with
+// their own session (target services keep enforcing role permissions).
 // Nil means the intent is text-only. Access checks mirror answer().
-func (h *Handler) actionFor(r *http.Request, intent string, p services.Principal) map[string]any {
+func (h *Handler) actionFor(r *http.Request, intent string, p services.Principal, actx actionContext) map[string]any {
 	switch intent {
 	case "apply_leave":
 		access, err := h.loadAccess(r, p)
@@ -373,6 +499,49 @@ func (h *Handler) actionFor(r *http.Request, intent string, p services.Principal
 				}},
 				{"name": "reason", "label": "Reason", "type": "textarea"},
 			},
+		}
+	case "create_announcement":
+		access, err := h.loadAccess(r, p)
+		if err != nil || !access.allowed(p, "", "announcements") {
+			return nil
+		}
+		text := extractAnnouncementText(actx.question)
+		if text == "" {
+			return nil
+		}
+		payload := map[string]any{
+			"type": "general", "title": announcementTitle(text), "message": text,
+		}
+		if actx.imageKey != "" {
+			payload["image_file_key"] = actx.imageKey
+		}
+		return map[string]any{
+			"type":            "execute",
+			"title":           "Post announcement to the company feed",
+			"summary":         text,
+			"endpoint":        "/api/v1/announcements",
+			"method":          "POST",
+			"payload":         payload,
+			"confirm_label":   "Post announcement",
+			"success_message": "Announcement posted to the feed.",
+		}
+	case "import_products":
+		access, err := h.loadAccess(r, p)
+		if err != nil || !access.allowed(p, "sales", "products") {
+			return nil
+		}
+		if actx.importRowCount == 0 {
+			return nil
+		}
+		return map[string]any{
+			"type":              "execute",
+			"title":             fmt.Sprintf("Import %d price-list row(s) into the product master", actx.importRowCount),
+			"summary":           "Excel rows are matched by item code — existing items are updated with the new prices, new item codes are created.",
+			"endpoint":          "/api/v1/products/import",
+			"method":            "POST",
+			"payload_from_rows": true,
+			"confirm_label":     fmt.Sprintf("Import %d row(s)", actx.importRowCount),
+			"success_message":   "Price list imported into the product master.",
 		}
 	case "my_attendance":
 		return map[string]any{"type": "open", "label": "Open attendance", "href": "/attendance"}
