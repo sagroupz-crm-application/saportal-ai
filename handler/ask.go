@@ -107,6 +107,13 @@ func matchIntent(q string, importRowCount int) string {
 		(has("add", "create", "post", "publish", "share", "send", "put up", "make") || strings.Contains(s, "announce:") || strings.Contains(s, "announcement:")) {
 		return "create_announcement"
 	}
+	if has("my ticket", "my request", "my open ticket", "show my ticket", "list my ticket", "view my ticket", "track my ticket") {
+		return "my_tickets"
+	}
+	if has("ticket", "request", "issue") &&
+		(has("raise", "create", "log", "file", "open", "submit", "report", "need") || strings.Contains(s, "ticket:") || strings.Contains(s, "request:")) {
+		return "create_ticket"
+	}
 	switch {
 	case strings.Contains(s, "approval") && (strings.Contains(s, "pending") || strings.Contains(s, "awaiting") || strings.Contains(s, "queue") || strings.Contains(s, "need")):
 		return "pending_approvals"
@@ -148,6 +155,7 @@ func (h *Handler) answer(r *http.Request, intent string, p services.Principal, a
 			"• “My target / quota” — targets vs closed amount\n" +
 			"• “Add announcement: <your message>” — posts a company notice after you confirm\n" +
 			"• “Import this price list” with the Excel file attached — imports products in bulk\n" +
+			"• “Raise a ticket: <subject>” — logs a request through the approval chain\n" +
 			"• “Apply for leave” — fill and submit the leave form right here", nil
 	}
 
@@ -167,6 +175,8 @@ func (h *Handler) answer(r *http.Request, intent string, p services.Principal, a
 		feature, menu = "", "announcements"
 	case "import_products":
 		feature, menu = "sales", "products"
+	case "create_ticket", "my_tickets":
+		feature, menu = "", "requests"
 	default:
 		feature, menu = "sales", "opportunities"
 	}
@@ -196,6 +206,18 @@ func (h *Handler) answer(r *http.Request, intent string, p services.Principal, a
 			return "Attach the price-list Excel file and I will map its columns (segment, vertical, brand, sub-brand, code, description, stock, units, prices) and import every row. Rows are matched by item code, so re-importing updates prices instead of duplicating.", nil
 		}
 		return fmt.Sprintf("I parsed %d item row(s) from your Excel file. Confirm below and I will import them into the product master — existing item codes get updated, new ones are created.", actx.importRowCount), nil
+	}
+
+	if intent == "create_ticket" {
+		subject := extractTicketSubject(actx.question)
+		if subject == "" {
+			return "", services.BadRequest("tell me what the ticket is about, e.g. “raise a ticket: my laptop charger is broken”")
+		}
+		return "I will raise a request for you — the form below is pre-filled with your subject. Pick the request type, add any details, and submit. It goes through the same approval chain as the Requests page.", nil
+	}
+
+	if intent == "my_tickets" {
+		return "Your requests live on the Requests screen — open it below to track status and approvals.", nil
 	}
 
 	scope, err := h.resolveDataScope(r, p, "", "", "")
@@ -470,6 +492,36 @@ func announcementTitle(text string) string {
 	return string(runes[:57]) + "…"
 }
 
+// extractTicketSubject removes the trigger phrase ("raise a ticket:",
+// "report an issue that …") and returns the request subject.
+func extractTicketSubject(q string) string {
+	s := strings.TrimSpace(q)
+	lower := strings.ToLower(s)
+	cut := func(prefix string) (string, bool) {
+		if strings.HasPrefix(lower, prefix) {
+			return strings.TrimSpace(s[len(prefix):]), true
+		}
+		return s, false
+	}
+	for _, prefix := range []string{
+		"raise a ticket:", "raise ticket:", "ticket:", "create a ticket:", "create ticket:",
+		"log a ticket:", "log ticket:", "file a ticket:", "file ticket:", "open a ticket:",
+		"open ticket:", "submit a ticket:", "submit ticket:", "raise a request:", "raise request:",
+		"create a request:", "create request:", "submit a request:", "submit request:", "request:",
+		"report an issue:", "report issue:", "report a problem:", "report problem:",
+	} {
+		if rest, ok := cut(prefix); ok {
+			return trimAnnouncement(rest)
+		}
+	}
+	for _, marker := range []string{"ticket that", "ticket for", "ticket about", "request that", "request for", "issue with", "issue:"} {
+		if i := strings.Index(lower, marker); i >= 0 {
+			return trimAnnouncement(s[i+len(marker):])
+		}
+	}
+	return trimAnnouncement(s)
+}
+
 // actionFor maps an intent to a structured follow-up the chat widget renders:
 // a mini-form submitted through the real API, a deep-link into a screen, or an
 // "execute" card the user confirms to run a write through the gateway with
@@ -543,6 +595,33 @@ func (h *Handler) actionFor(r *http.Request, intent string, p services.Principal
 			"confirm_label":     fmt.Sprintf("Import %d row(s)", actx.importRowCount),
 			"success_message":   "Price list imported into the product master.",
 		}
+	case "create_ticket":
+		access, err := h.loadAccess(r, p)
+		if err != nil || !access.allowed(p, "", "requests") {
+			return nil
+		}
+		subject := extractTicketSubject(actx.question)
+		if subject == "" {
+			return nil
+		}
+		return map[string]any{
+			"type":            "form",
+			"title":           "Raise a request",
+			"endpoint":        "/api/v1/tickets",
+			"method":          "POST",
+			"success_message": "Request raised — it is now in the approval chain.",
+			"fields": []map[string]any{
+				{"name": "request_type_id", "label": "Request type", "type": "select", "options_endpoint": "/api/v1/request-types", "option_label": "name", "option_value": "id", "required": true},
+				{"name": "subject", "label": "Subject", "type": "text", "required": true, "value": subject},
+				{"name": "description", "label": "Details", "type": "textarea"},
+			},
+		}
+	case "my_tickets":
+		access, err := h.loadAccess(r, p)
+		if err != nil || !access.allowed(p, "", "requests") {
+			return nil
+		}
+		return map[string]any{"type": "open", "label": "Open my requests", "href": "/requests"}
 	case "my_attendance":
 		return map[string]any{"type": "open", "label": "Open attendance", "href": "/attendance"}
 	case "expenses_summary":
