@@ -5,6 +5,7 @@ package handler
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -134,6 +135,27 @@ func matchIntent(q string, importRowCount int) string {
 	}
 }
 
+func formatIndianInt(n int64) string {
+	if n < 0 {
+		return "-" + formatIndianInt(-n)
+	}
+	s := fmt.Sprintf("%d", n)
+	if len(s) <= 3 {
+		return s
+	}
+	last3 := s[len(s)-3:]
+	rest := s[:len(s)-3]
+	var parts []string
+	for len(rest) > 2 {
+		parts = append([]string{rest[len(rest)-2:]}, parts...)
+		rest = rest[:len(rest)-2]
+	}
+	if len(rest) > 0 {
+		parts = append([]string{rest}, parts...)
+	}
+	return fmt.Sprintf("%s,%s", strings.Join(parts, ","), last3)
+}
+
 func money(v float64) string {
 	if v >= 10000000 {
 		return fmt.Sprintf("₹%.2f Cr", v/10000000)
@@ -141,7 +163,7 @@ func money(v float64) string {
 	if v >= 100000 {
 		return fmt.Sprintf("₹%.2f L", v/100000)
 	}
-	return fmt.Sprintf("₹%.0f", v)
+	return "₹" + formatIndianInt(int64(math.Round(v)))
 }
 
 func (h *Handler) answer(r *http.Request, intent string, p services.Principal, actx actionContext) (string, error) {
