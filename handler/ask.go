@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -35,9 +36,10 @@ type chatAttachment struct {
 func (h *Handler) Ask(w http.ResponseWriter, r *http.Request) {
 	p, _ := services.FromContext(r.Context())
 	var req struct {
-		Question    string           `json:"question"`
-		Attachments []chatAttachment `json:"attachments"`
-		ImportRows  []map[string]any `json:"import_rows"`
+		Question      string           `json:"question"`
+		Attachments   []chatAttachment `json:"attachments"`
+		ImportRows    []map[string]any `json:"import_rows"`
+		ImportHeaders []string         `json:"import_headers"`
 	}
 	if err := services.Decode(r, &req); err != nil {
 		services.Error(w, r, err)
@@ -61,15 +63,27 @@ func (h *Handler) Ask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	intent := matchIntent(q, len(req.ImportRows))
-	actx := actionContext{question: q, importRowCount: len(req.ImportRows)}
+	headers := req.ImportHeaders
+	if len(headers) == 0 && len(req.ImportRows) > 0 {
+		for k := range req.ImportRows[0] {
+			headers = append(headers, k)
+		}
+		sort.Strings(headers)
+	}
+
+	actx := actionContext{
+		question:       q,
+		importRowCount: len(req.ImportRows),
+		importHeaders:  headers,
+	}
 	for _, a := range req.Attachments {
 		if a.FileKey != "" && strings.HasPrefix(strings.ToLower(a.ContentType), "image/") {
 			actx.imageKey = a.FileKey
 			actx.imageName = a.Name
 		}
 	}
-	answer, err := h.answer(r, intent, p, actx)
+
+	intent, answer, action, err := h.dispatchAsk(r, p, actx)
 	if err != nil {
 		services.Error(w, r, err)
 		return
@@ -84,55 +98,114 @@ func (h *Handler) Ask(w http.ResponseWriter, r *http.Request) {
 		"intent": intent, "question": q, "answer": answer,
 		"answered_at": time.Now().UTC(),
 	}
-	if action := h.actionFor(r, intent, p, actx); action != nil {
+	if action != nil {
 		data["action"] = action
 	}
 
 	services.JSON(w, http.StatusOK, map[string]any{"data": data})
 }
 
-func matchIntent(q string, importRowCount int) string {
-	s := strings.ToLower(q)
-	has := func(words ...string) bool {
-		for _, word := range words {
-			if strings.Contains(s, word) {
-				return true
-			}
+func (h *Handler) dispatchAsk(r *http.Request, p services.Principal, actx actionContext) (string, string, map[string]any, error) {
+	access, err := h.loadAccess(r, p)
+	if err != nil {
+		return "", "", nil, err
+	}
+	q := actx.question
+
+	if isBulkUploadIntent(q, actx.importRowCount) {
+		ans, act, err := h.answerBulkUpload(r, p, access, actx)
+		return "bulk_import", ans, act, err
+	}
+	qLow := strings.ToLower(strings.TrimSpace(q))
+	explicitNav := strings.HasPrefix(qLow, "go to ") || strings.HasPrefix(qLow, "goto ") ||
+		strings.HasPrefix(qLow, "open ") || strings.HasPrefix(qLow, "navigate to ") || strings.HasPrefix(qLow, "switch to ")
+	if explicitNav {
+		if doc, ok := matchNavigationCommand(q); ok {
+			ans, act, err := h.answerNavigation(r, p, access, doc)
+			return "navigate", ans, act, err
 		}
-		return false
 	}
-	if importRowCount > 0 || (has("import", "upload") && has("price list", "pricelist", "price sheet", "product")) {
-		return "import_products"
+	if isReportRequest(q) {
+		ans, act, err := h.runDynamicReport(r, p, access, q)
+		return "report", ans, act, err
 	}
-	if has("announcement", "announce", "broadcast", "circular") &&
-		(has("add", "create", "post", "publish", "share", "send", "put up", "make") || strings.Contains(s, "announce:") || strings.Contains(s, "announcement:")) {
-		return "create_announcement"
+	if doc, ok := matchNavigationCommand(q); ok {
+		ans, act, err := h.answerNavigation(r, p, access, doc)
+		return "navigate", ans, act, err
 	}
-	if has("my ticket", "my request", "my open ticket", "show my ticket", "list my ticket", "view my ticket", "track my ticket") {
-		return "my_tickets"
+	if actIntent := matchActionIntent(q); actIntent != "" {
+		ans, act, err := h.answerAction(r, actIntent, p, access, actx)
+		return actIntent, ans, act, err
 	}
-	if has("ticket", "request", "issue") &&
-		(has("raise", "create", "log", "file", "open", "submit", "report", "need") || strings.Contains(s, "ticket:") || strings.Contains(s, "request:")) {
-		return "create_ticket"
+
+	intent := matchOperationalIntent(q)
+	if intent != "" {
+		ans, err := h.answerOperational(r, intent, p, access)
+		if err != nil {
+			return intent, "", nil, err
+		}
+		return intent, ans, h.actionForOperational(r, intent, p, access), nil
 	}
+
+	if isKnowledgeQuery(q) {
+		ans, act := h.answerKnowledge(r, p, access, q)
+		return "knowledge", ans, act, nil
+	}
+	if _, ok := findCatalogDoc(q); ok {
+		ans, act := h.answerKnowledge(r, p, access, q)
+		return "knowledge", ans, act, nil
+	}
+
+	return "general", h.generalCapabilitiesAnswer(r, p, access), nil, nil
+}
+
+func matchOperationalIntent(q string) string {
+	s := strings.ToLower(q)
 	switch {
 	case strings.Contains(s, "approval") && (strings.Contains(s, "pending") || strings.Contains(s, "awaiting") || strings.Contains(s, "queue") || strings.Contains(s, "need")):
 		return "pending_approvals"
-	case has("attendance", "check in", "check-in", "checkin", "present days", "work from home", "wfh"):
+	case containsAny(s, "attendance", "present days", "work from home", "wfh"):
 		return "my_attendance"
-	case has("top ", "biggest deal", "largest deal"):
+	case containsAny(s, "top ", "biggest deal", "largest deal"):
 		return "top_opportunities"
-	case (has("apply", "request", "book", "want", "need", "raise", "file") && strings.Contains(s, "leave")) || has("apply for leave", "leave application"):
-		return "apply_leave"
-	case has("expense", "claim", "reimburs", "travel bill"):
+	case containsAny(s, "expense", "claim", "reimburs", "travel bill"):
 		return "expenses_summary"
-	case has("target", "quota", "goal"):
+	case containsAny(s, "target", "quota", "goal"):
 		return "quota_target"
-	case has("pipeline", "opportunit", "deal", "sales summary", "funnel"):
+	case containsAny(s, "pipeline", "opportunit", "deal", "sales summary", "funnel"):
 		return "pipeline_summary"
 	default:
-		return "general"
+		return ""
 	}
+}
+
+func (h *Handler) generalCapabilitiesAnswer(r *http.Request, p services.Principal, access workspaceAccess) string {
+	lines := []string{
+		"I can guide you through SA Portal, navigate screens, run actions/approvals, validate bulk spreadsheets, and build reports — all strictly within your role permissions.",
+	}
+	if access.allowed(p, "sales", "opportunities") {
+		lines = append(lines, "• “Show my sales pipeline report” or “Create lead: <company>”")
+	}
+	if access.allowed(p, "leaves", "leaves") {
+		lines = append(lines, "• “Apply for leave” or “Leave report this month”")
+	}
+	if access.allowed(p, "attendance", "attendance") {
+		lines = append(lines, "• “Check in WFH” or “My attendance this month”")
+	}
+	if access.allowed(p, "", "announcements") {
+		lines = append(lines, "• “Add announcement: <message>”")
+	}
+	if access.allowed(p, "", "requests") {
+		lines = append(lines, "• “Raise a ticket: <subject>” or “My tickets”")
+	}
+	visible := 0
+	for _, doc := range portalCatalog {
+		if h.canSeeCatalogItem(r, p, access, doc) {
+			visible++
+		}
+	}
+	lines = append(lines, fmt.Sprintf("• “What modules can I access?” (%d screens enabled) or “Go to <screen>”", visible))
+	return strings.Join(lines, "\n")
 }
 
 func formatIndianInt(n int64) string {
@@ -166,39 +239,13 @@ func money(v float64) string {
 	return "₹" + formatIndianInt(int64(math.Round(v)))
 }
 
-func (h *Handler) answer(r *http.Request, intent string, p services.Principal, actx actionContext) (string, error) {
-	if intent == "general" {
-		return "I can answer questions about your SA Portal data — and I can also do things for you. Try:\n" +
-			"• “Show my sales pipeline” — opportunity counts and value by stage\n" +
-			"• “What is pending my approval?” — your actionable approval queue\n" +
-			"• “My attendance this month” — your check-in summary\n" +
-			"• “Top opportunities” — biggest open deals in your access scope\n" +
-			"• “Expenses this month” — claim and reimbursement status\n" +
-			"• “My target / quota” — targets vs closed amount\n" +
-			"• “Add announcement: <your message>” — posts a company notice after you confirm\n" +
-			"• “Import this price list” with the Excel file attached — imports products in bulk\n" +
-			"• “Raise a ticket: <subject>” — logs a request through the approval chain\n" +
-			"• “Apply for leave” — fill and submit the leave form right here", nil
-	}
-
-	access, err := h.loadAccess(r, p)
-	if err != nil {
-		return "", err
-	}
+func (h *Handler) answerOperational(r *http.Request, intent string, p services.Principal, access workspaceAccess) (string, error) {
 	feature, menu := "", ""
 	switch intent {
 	case "my_attendance":
 		feature, menu = "attendance", "attendance"
-	case "apply_leave":
-		feature, menu = "leaves", "leaves"
 	case "expenses_summary":
 		feature, menu = "claims", "claims"
-	case "create_announcement":
-		feature, menu = "", "announcements"
-	case "import_products":
-		feature, menu = "sales", "products"
-	case "create_ticket", "my_tickets":
-		feature, menu = "", "requests"
 	default:
 		feature, menu = "sales", "opportunities"
 	}
@@ -209,37 +256,6 @@ func (h *Handler) answer(r *http.Request, intent string, p services.Principal, a
 		}
 	} else if !access.allowed(p, feature, menu) {
 		return "", services.Forbidden("this action is not enabled for your role or workspace")
-	}
-
-	if intent == "create_announcement" {
-		text := extractAnnouncementText(actx.question)
-		if text == "" {
-			return "", services.BadRequest("tell me the announcement text, e.g. “add announcement: welcome to the team”")
-		}
-		out := "I will post this announcement to the company feed — confirm below:\n\n“" + text + "”"
-		if actx.imageKey != "" {
-			out += "\n\nWith the attached image (" + actx.imageName + ")."
-		}
-		return out, nil
-	}
-
-	if intent == "import_products" {
-		if actx.importRowCount == 0 {
-			return "Attach the price-list Excel file and I will map its columns (segment, vertical, brand, sub-brand, code, description, stock, units, prices) and import every row. Rows are matched by item code, so re-importing updates prices instead of duplicating.", nil
-		}
-		return fmt.Sprintf("I parsed %d item row(s) from your Excel file. Confirm below and I will import them into the product master — existing item codes get updated, new ones are created.", actx.importRowCount), nil
-	}
-
-	if intent == "create_ticket" {
-		subject := extractTicketSubject(actx.question)
-		if subject == "" {
-			return "", services.BadRequest("tell me what the ticket is about, e.g. “raise a ticket: my laptop charger is broken”")
-		}
-		return "I will raise a request for you — the form below is pre-filled with your subject. Pick the request type, add any details, and submit. It goes through the same approval chain as the Requests page.", nil
-	}
-
-	if intent == "my_tickets" {
-		return "Your requests live on the Requests screen — open it below to track status and approvals.", nil
 	}
 
 	scope, err := h.resolveDataScope(r, p, "", "", "")
@@ -463,6 +479,7 @@ type actionContext struct {
 	imageKey       string
 	imageName      string
 	importRowCount int
+	importHeaders  []string
 }
 
 // extractAnnouncementText removes the trigger phrase ("add announcement:",
@@ -544,110 +561,18 @@ func extractTicketSubject(q string) string {
 	return trimAnnouncement(s)
 }
 
-// actionFor maps an intent to a structured follow-up the chat widget renders:
-// a mini-form submitted through the real API, a deep-link into a screen, or an
-// "execute" card the user confirms to run a write through the gateway with
-// their own session (target services keep enforcing role permissions).
-// Nil means the intent is text-only. Access checks mirror answer().
-func (h *Handler) actionFor(r *http.Request, intent string, p services.Principal, actx actionContext) map[string]any {
+// actionForOperational attaches a scoped quick link to read-only KPI summaries.
+func (h *Handler) actionForOperational(_ *http.Request, intent string, p services.Principal, access workspaceAccess) map[string]any {
 	switch intent {
-	case "apply_leave":
-		access, err := h.loadAccess(r, p)
-		if err != nil || !access.allowed(p, "leaves", "leaves") {
-			return nil
-		}
-		return map[string]any{
-			"type":            "form",
-			"title":           "Apply for leave",
-			"endpoint":        "/api/v1/leaves/requests",
-			"method":          "POST",
-			"success_message": "Leave request submitted for approval.",
-			"fields": []map[string]any{
-				{"name": "leave_type_id", "label": "Leave type", "type": "select", "options_endpoint": "/api/v1/leaves/types", "option_label": "name", "option_value": "id", "required": true},
-				{"name": "from_day", "label": "From date", "type": "date", "required": true},
-				{"name": "to_day", "label": "To date", "type": "date", "required": true},
-				{"name": "session", "label": "Session", "type": "select", "required": true, "options": []map[string]string{
-					{"value": "full", "label": "Full day"},
-					{"value": "first_half", "label": "First half"},
-					{"value": "second_half", "label": "Second half"},
-				}},
-				{"name": "reason", "label": "Reason", "type": "textarea"},
-			},
-		}
-	case "create_announcement":
-		access, err := h.loadAccess(r, p)
-		if err != nil || !access.allowed(p, "", "announcements") {
-			return nil
-		}
-		text := extractAnnouncementText(actx.question)
-		if text == "" {
-			return nil
-		}
-		payload := map[string]any{
-			"type": "general", "title": announcementTitle(text), "message": text,
-		}
-		if actx.imageKey != "" {
-			payload["image_file_key"] = actx.imageKey
-		}
-		return map[string]any{
-			"type":            "execute",
-			"title":           "Post announcement to the company feed",
-			"summary":         text,
-			"endpoint":        "/api/v1/announcements",
-			"method":          "POST",
-			"payload":         payload,
-			"confirm_label":   "Post announcement",
-			"success_message": "Announcement posted to the feed.",
-		}
-	case "import_products":
-		access, err := h.loadAccess(r, p)
-		if err != nil || !access.allowed(p, "sales", "products") {
-			return nil
-		}
-		if actx.importRowCount == 0 {
-			return nil
-		}
-		return map[string]any{
-			"type":              "execute",
-			"title":             fmt.Sprintf("Import %d price-list row(s) into the product master", actx.importRowCount),
-			"summary":           "Excel rows are matched by item code — existing items are updated with the new prices, new item codes are created.",
-			"endpoint":          "/api/v1/products/import",
-			"method":            "POST",
-			"payload_from_rows": true,
-			"confirm_label":     fmt.Sprintf("Import %d row(s)", actx.importRowCount),
-			"success_message":   "Price list imported into the product master.",
-		}
-	case "create_ticket":
-		access, err := h.loadAccess(r, p)
-		if err != nil || !access.allowed(p, "", "requests") {
-			return nil
-		}
-		subject := extractTicketSubject(actx.question)
-		if subject == "" {
-			return nil
-		}
-		return map[string]any{
-			"type":            "form",
-			"title":           "Raise a request",
-			"endpoint":        "/api/v1/tickets",
-			"method":          "POST",
-			"success_message": "Request raised — it is now in the approval chain.",
-			"fields": []map[string]any{
-				{"name": "request_type_id", "label": "Request type", "type": "select", "options_endpoint": "/api/v1/request-types", "option_label": "name", "option_value": "id", "required": true},
-				{"name": "subject", "label": "Subject", "type": "text", "required": true, "value": subject},
-				{"name": "description", "label": "Details", "type": "textarea"},
-			},
-		}
-	case "my_tickets":
-		access, err := h.loadAccess(r, p)
-		if err != nil || !access.allowed(p, "", "requests") {
-			return nil
-		}
-		return map[string]any{"type": "open", "label": "Open my requests", "href": "/requests"}
 	case "my_attendance":
 		return map[string]any{"type": "open", "label": "Open attendance", "href": "/attendance"}
 	case "expenses_summary":
 		return map[string]any{"type": "open", "label": "Open expense claims", "href": "/claims"}
+	case "pipeline_summary", "top_opportunities":
+		if access.allowed(p, "sales", "sales-dashboard") {
+			return map[string]any{"type": "open", "label": "Open Sales Dashboard", "href": "/sales-dashboard"}
+		}
+		return map[string]any{"type": "open", "label": "Open opportunities", "href": "/opportunities"}
 	}
 	return nil
 }

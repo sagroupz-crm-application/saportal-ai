@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"ai/services"
 )
@@ -130,6 +132,106 @@ func (h *Handler) loadAccess(r *http.Request, p services.Principal) (workspaceAc
 		}
 	}
 	return access, nil
+}
+
+// legacyPermission mirrors saportal-identity's pre-matrix permission fallback.
+func legacyPermission(role services.Role, key string) bool {
+	if role == services.RoleSuperAdmin {
+		return true
+	}
+	parts := strings.SplitN(key, ".", 2)
+	if len(parts) != 2 {
+		return false
+	}
+	module, action := parts[0], parts[1]
+	if module == "audit_logs" {
+		return action == "view" && (role == services.RoleHRAdmin || role == services.RoleMD || role == services.RoleManager)
+	}
+	if action == "view" {
+		return true
+	}
+	if role == services.RoleMD {
+		return module == "settings" && action == "edit"
+	}
+	if role != services.RoleHRAdmin {
+		return false
+	}
+	switch module {
+	case "users":
+		return action == "create" || action == "edit"
+	case "roles", "stages", "custom_fields", "workflows", "automations", "hierarchy", "expense_rates":
+		return action == "create" || action == "edit" || action == "delete"
+	case "settings", "workspace", "labels":
+		return action == "edit"
+	default:
+		return false
+	}
+}
+
+func (h *Handler) hasPermission(r *http.Request, p services.Principal, key string) bool {
+	if key == "" || p.Role == services.RoleSuperAdmin {
+		return true
+	}
+	var currentRole services.Role
+	var granted, configured bool
+	err := h.DB.QueryRow(r.Context(), `
+		SELECT u.role,
+			EXISTS(SELECT 1 FROM role_permissions rp
+				WHERE rp.role_id=u.role_id AND rp.workspace_id=u.workspace_id AND rp.permission_key=$2),
+			EXISTS(SELECT 1 FROM role_permissions rp
+				WHERE rp.role_id=u.role_id AND rp.workspace_id=u.workspace_id)
+		FROM users u
+		WHERE u.id=$1 AND u.workspace_id=client_workspace_id($3) AND u.is_active`,
+		p.UserID, key, p.OrgID).Scan(&currentRole, &granted, &configured)
+	if err != nil {
+		return false
+	}
+	if currentRole == services.RoleSuperAdmin {
+		return true
+	}
+	if configured {
+		return granted
+	}
+	return legacyPermission(currentRole, key)
+}
+
+func resolveFeatureDataScope(ctx context.Context, db *services.Pool, p services.Principal, feature string) string {
+	var raw string
+	err := db.QueryRow(ctx, `
+		SELECT COALESCE(r.data_scopes::text, '{}')
+		FROM users u JOIN roles r ON r.id = u.role_id
+		WHERE u.id = $1`, p.UserID).Scan(&raw)
+	if err == nil && raw != "" && raw != "{}" {
+		var scopes map[string]string
+		if json.Unmarshal([]byte(raw), &scopes) == nil {
+			if s, ok := scopes[feature]; ok && (s == "self" || s == "team" || s == "all") {
+				return s
+			}
+		}
+	}
+	if p.Role.IsFieldStaff() {
+		return "self"
+	}
+	if p.Role == services.RoleManager || p.Role == services.RoleLead {
+		return "team"
+	}
+	return "all"
+}
+
+func featureScopeSQL(column, userParam, scope string) string {
+	switch scope {
+	case "self":
+		return " AND " + column + " = " + userParam + " "
+	case "team":
+		return ` AND ` + column + ` IN (
+			WITH RECURSIVE team AS (
+				SELECT id FROM users WHERE id = ` + userParam + `
+				UNION ALL
+				SELECT u.id FROM users u JOIN team t ON u.manager_id = t.id
+			) SELECT id FROM team) `
+	default:
+		return ""
+	}
 }
 
 func (a workspaceAccess) allowed(p services.Principal, feature, menu string) bool {
