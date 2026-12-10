@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"strings"
 	"testing"
 
 	"ai/services"
@@ -104,5 +105,21 @@ func TestRoleCatalogVisibilityAndPermissions(t *testing.T) {
 	}
 	if roleInList(services.RoleEmployee, services.RoleHRAdmin, services.RoleManager) {
 		t.Fatal("employee must not pass HR/Manager role check")
+	}
+}
+
+func TestOrdersManualAndFollowUpContext(t *testing.T) {
+	doc, ok := findCatalogDoc("can you explain whats is menu order & payment refers too")
+	if !ok || doc.Key != "orders" {
+		t.Fatalf("findCatalogDoc(order & payment) = (%v, %+v), want key=orders", ok, doc.Key)
+	}
+	if !isExplanatoryManualQuestion("can you explain whats is menu order & payment refers too") {
+		t.Fatal("expected explanatory manual detection for 'order & payment'")
+	}
+	if !isDetailFollowUp("i need details explaination and how to use it") {
+		t.Fatal("expected follow-up detail detection even with spelling typo 'explaination'")
+	}
+	if !strings.Contains(doc.Manual, "Collect") || !strings.Contains(doc.Manual, "Export CSV") {
+		t.Fatal("Orders & Payments manual missing concrete usage instructions")
 	}
 }

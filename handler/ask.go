@@ -28,6 +28,13 @@ type chatAttachment struct {
 	FileKey     string `json:"file_key"`
 }
 
+type chatHistoryTurn struct {
+	Role     string `json:"role"`
+	Text     string `json:"text"`
+	Intent   string `json:"intent,omitempty"`
+	TopicKey string `json:"topic_key,omitempty"`
+}
+
 // Ask handles POST /api/v1/ai/ask. Besides read-only questions it accepts chat
 // attachments: pre-parsed price-list rows (import intent) and uploaded images
 // (attached to an announcement). Write intents return a permission-gated
@@ -36,10 +43,12 @@ type chatAttachment struct {
 func (h *Handler) Ask(w http.ResponseWriter, r *http.Request) {
 	p, _ := services.FromContext(r.Context())
 	var req struct {
-		Question      string           `json:"question"`
-		Attachments   []chatAttachment `json:"attachments"`
-		ImportRows    []map[string]any `json:"import_rows"`
-		ImportHeaders []string         `json:"import_headers"`
+		Question      string            `json:"question"`
+		Attachments   []chatAttachment  `json:"attachments"`
+		ImportRows    []map[string]any  `json:"import_rows"`
+		ImportHeaders []string          `json:"import_headers"`
+		History       []chatHistoryTurn `json:"history"`
+		LastTopic     string            `json:"last_topic"`
 	}
 	if err := services.Decode(r, &req); err != nil {
 		services.Error(w, r, err)
@@ -71,10 +80,25 @@ func (h *Handler) Ask(w http.ResponseWriter, r *http.Request) {
 		sort.Strings(headers)
 	}
 
+	lastTopic := strings.TrimSpace(req.LastTopic)
+	if lastTopic == "" {
+		for i := len(req.History) - 1; i >= 0; i-- {
+			if tk := strings.TrimSpace(req.History[i].TopicKey); tk != "" {
+				lastTopic = tk
+				break
+			}
+			if doc, ok := findCatalogDoc(req.History[i].Text); ok {
+				lastTopic = doc.Key
+				break
+			}
+		}
+	}
+
 	actx := actionContext{
 		question:       q,
 		importRowCount: len(req.ImportRows),
 		importHeaders:  headers,
+		lastTopicKey:   lastTopic,
 	}
 	for _, a := range req.Attachments {
 		if a.FileKey != "" && strings.HasPrefix(strings.ToLower(a.ContentType), "image/") {
@@ -83,7 +107,7 @@ func (h *Handler) Ask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	intent, answer, action, err := h.dispatchAsk(r, p, actx)
+	intent, answer, action, topicKey, err := h.dispatchAsk(r, p, actx)
 	if err != nil {
 		services.Error(w, r, err)
 		return
@@ -98,6 +122,9 @@ func (h *Handler) Ask(w http.ResponseWriter, r *http.Request) {
 		"intent": intent, "question": q, "answer": answer,
 		"answered_at": time.Now().UTC(),
 	}
+	if topicKey != "" {
+		data["topic_key"] = topicKey
+	}
 	if action != nil {
 		data["action"] = action
 	}
@@ -105,16 +132,21 @@ func (h *Handler) Ask(w http.ResponseWriter, r *http.Request) {
 	services.JSON(w, http.StatusOK, map[string]any{"data": data})
 }
 
-func (h *Handler) dispatchAsk(r *http.Request, p services.Principal, actx actionContext) (string, string, map[string]any, error) {
+func isExplanatoryManualQuestion(q string) bool {
+	s := normalizeKnowledgeQuery(q)
+	return containsAny(s, "explain", "manual", "how to use", "how does", "refers to", "what is menu", "what is the menu", "step by step", "detail explanation", "detailed explanation", "user guide", "walkthrough")
+}
+
+func (h *Handler) dispatchAsk(r *http.Request, p services.Principal, actx actionContext) (string, string, map[string]any, string, error) {
 	access, err := h.loadAccess(r, p)
 	if err != nil {
-		return "", "", nil, err
+		return "", "", nil, "", err
 	}
 	q := actx.question
 
 	if isBulkUploadIntent(q, actx.importRowCount) {
 		ans, act, err := h.answerBulkUpload(r, p, access, actx)
-		return "bulk_import", ans, act, err
+		return "bulk_import", ans, act, "", err
 	}
 	qLow := strings.ToLower(strings.TrimSpace(q))
 	explicitNav := strings.HasPrefix(qLow, "go to ") || strings.HasPrefix(qLow, "goto ") ||
@@ -122,41 +154,49 @@ func (h *Handler) dispatchAsk(r *http.Request, p services.Principal, actx action
 	if explicitNav {
 		if doc, ok := matchNavigationCommand(q); ok {
 			ans, act, err := h.answerNavigation(r, p, access, doc)
-			return "navigate", ans, act, err
+			return "navigate", ans, act, doc.Key, err
 		}
 	}
 	if isReportRequest(q) {
 		ans, act, err := h.runDynamicReport(r, p, access, q)
-		return "report", ans, act, err
+		return "report", ans, act, "", err
+	}
+	if isDetailFollowUp(q) && actx.lastTopicKey != "" {
+		ans, act, topicKey := h.answerKnowledge(r, p, access, q, actx.lastTopicKey)
+		return "knowledge", ans, act, topicKey, nil
+	}
+	if isExplanatoryManualQuestion(q) {
+		ans, act, topicKey := h.answerKnowledge(r, p, access, q, actx.lastTopicKey)
+		return "knowledge", ans, act, topicKey, nil
 	}
 	if doc, ok := matchNavigationCommand(q); ok {
 		ans, act, err := h.answerNavigation(r, p, access, doc)
-		return "navigate", ans, act, err
+		return "navigate", ans, act, doc.Key, err
 	}
 	if actIntent := matchActionIntent(q); actIntent != "" {
 		ans, act, err := h.answerAction(r, actIntent, p, access, actx)
-		return actIntent, ans, act, err
+		return actIntent, ans, act, "", err
 	}
 
 	intent := matchOperationalIntent(q)
 	if intent != "" {
 		ans, err := h.answerOperational(r, intent, p, access)
 		if err != nil {
-			return intent, "", nil, err
+			return intent, "", nil, "", err
 		}
-		return intent, ans, h.actionForOperational(r, intent, p, access), nil
+		return intent, ans, h.actionForOperational(r, intent, p, access), "", nil
 	}
 
 	if isKnowledgeQuery(q) {
-		ans, act := h.answerKnowledge(r, p, access, q)
-		return "knowledge", ans, act, nil
+		ans, act, topicKey := h.answerKnowledge(r, p, access, q, actx.lastTopicKey)
+		return "knowledge", ans, act, topicKey, nil
 	}
 	if _, ok := findCatalogDoc(q); ok {
-		ans, act := h.answerKnowledge(r, p, access, q)
-		return "knowledge", ans, act, nil
+		ans, act, topicKey := h.answerKnowledge(r, p, access, q, actx.lastTopicKey)
+		return "knowledge", ans, act, topicKey, nil
 	}
 
-	return "general", h.generalCapabilitiesAnswer(r, p, access), nil, nil
+	return "general", h.generalCapabilitiesAnswer(r, p, access), nil, "", nil
 }
 
 func matchOperationalIntent(q string) string {
@@ -480,6 +520,7 @@ type actionContext struct {
 	imageName      string
 	importRowCount int
 	importHeaders  []string
+	lastTopicKey   string
 }
 
 // extractAnnouncementText removes the trigger phrase ("add announcement:",
