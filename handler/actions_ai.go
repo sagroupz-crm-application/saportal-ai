@@ -283,7 +283,9 @@ func matchActionIntent(q string) string {
 	s := strings.ToLower(strings.TrimSpace(q))
 	switch {
 	case containsAny(s, "announcement", "announce", "broadcast", "circular") &&
-		(containsAny(s, "add", "create", "post", "publish", "share", "send", "put up", "make") || strings.Contains(s, "announce:") || strings.Contains(s, "announcement:")):
+		(containsAny(s, "add", "create", "post", "publish", "share", "send", "put up", "make", "draft", "write") || strings.Contains(s, ":")):
+		return "create_announcement"
+	case containsAny(s, "create post", "create a post", "add post", "add a post", "new post", "publish post", "share post", "post:"):
 		return "create_announcement"
 	case containsAny(s, "my ticket", "my request", "my open ticket", "show my ticket", "list my ticket", "view my ticket", "track my ticket"):
 		return "my_tickets"
@@ -344,18 +346,19 @@ func (h *Handler) answerAction(r *http.Request, intent string, p services.Princi
 		if !access.allowed(p, "", "announcements") {
 			return "", nil, services.Forbidden("announcements are not enabled for your role or workspace")
 		}
-		text := extractAnnouncementText(actx.question)
-		if text == "" {
-			return "Tell me what you'd like to announce, for example: “Add announcement: Office closes at 4 PM on Friday.”", nil, nil
+		draft := h.buildAnnouncementDraft(r, actx)
+		if draft.Message == "" {
+			return "Tell me what you'd like to announce, for example: “Add announcement: Welcome everyone to SA Portal!”", nil, nil
 		}
-		payload := map[string]any{"type": "general", "title": announcementTitle(text), "message": text}
+		payload := map[string]any{"type": draft.Type, "title": draft.Title, "message": draft.Message}
 		if actx.imageKey != "" {
 			payload["image_file_key"] = actx.imageKey
 		}
-		return "I've drafted that announcement. Click **Post announcement** below to publish it to the company feed.", map[string]any{
+		return draft.Reply, map[string]any{
 			"type":            "execute",
-			"title":           "Post announcement to the company feed",
-			"summary":         text,
+			"preview_kind":    "announcement",
+			"title":           draft.Title,
+			"summary":         draft.Message,
 			"endpoint":        "/api/v1/announcements",
 			"method":          "POST",
 			"payload":         payload,

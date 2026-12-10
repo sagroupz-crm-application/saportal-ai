@@ -35,6 +35,13 @@ type chatHistoryTurn struct {
 	TopicKey string `json:"topic_key,omitempty"`
 }
 
+type chatSessionDraft struct {
+	Endpoint string `json:"endpoint,omitempty"`
+	Type     string `json:"type,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Message  string `json:"message,omitempty"`
+}
+
 // Ask handles POST /api/v1/ai/ask. Besides read-only questions it accepts chat
 // attachments: pre-parsed price-list rows (import intent) and uploaded images
 // (attached to an announcement). Write intents return a permission-gated
@@ -47,8 +54,12 @@ func (h *Handler) Ask(w http.ResponseWriter, r *http.Request) {
 		Attachments   []chatAttachment  `json:"attachments"`
 		ImportRows    []map[string]any  `json:"import_rows"`
 		ImportHeaders []string          `json:"import_headers"`
+		SessionID     string            `json:"session_id"`
+		CurrentPath   string            `json:"current_path"`
 		History       []chatHistoryTurn `json:"history"`
 		LastTopic     string            `json:"last_topic"`
+		LastIntent    string            `json:"last_intent"`
+		LastDraft     chatSessionDraft  `json:"last_draft"`
 	}
 	if err := services.Decode(r, &req); err != nil {
 		services.Error(w, r, err)
@@ -94,11 +105,28 @@ func (h *Handler) Ask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	lastIntent := strings.TrimSpace(req.LastIntent)
+	if lastIntent == "" {
+		for i := len(req.History) - 1; i >= 0; i-- {
+			if in := strings.TrimSpace(req.History[i].Intent); in != "" {
+				lastIntent = in
+				break
+			}
+		}
+	}
+
 	actx := actionContext{
-		question:       q,
-		importRowCount: len(req.ImportRows),
-		importHeaders:  headers,
-		lastTopicKey:   lastTopic,
+		question:          q,
+		importRowCount:    len(req.ImportRows),
+		importHeaders:     headers,
+		sessionID:         strings.TrimSpace(req.SessionID),
+		currentPath:       strings.TrimSpace(req.CurrentPath),
+		history:           req.History,
+		lastTopicKey:      lastTopic,
+		lastIntent:        lastIntent,
+		lastDraftEndpoint: strings.TrimSpace(req.LastDraft.Endpoint),
+		lastDraftTitle:    strings.TrimSpace(req.LastDraft.Title),
+		lastDraftMessage:  strings.TrimSpace(req.LastDraft.Message),
 	}
 	for _, a := range req.Attachments {
 		if a.FileKey != "" && strings.HasPrefix(strings.ToLower(a.ContentType), "image/") {
@@ -157,6 +185,10 @@ func (h *Handler) dispatchAsk(r *http.Request, p services.Principal, actx action
 			return "navigate", ans, act, doc.Key, err
 		}
 	}
+	if isAnnouncementDraftIntent(q, actx) {
+		ans, act, err := h.answerAction(r, "create_announcement", p, access, actx)
+		return "create_announcement", ans, act, "announcements", err
+	}
 	if isReportRequest(q) {
 		ans, act, err := h.runDynamicReport(r, p, access, q)
 		return "report", ans, act, "", err
@@ -196,7 +228,8 @@ func (h *Handler) dispatchAsk(r *http.Request, p services.Principal, actx action
 		return "knowledge", ans, act, topicKey, nil
 	}
 
-	return "general", h.generalCapabilitiesAnswer(r, p, access), nil, "", nil
+	ans, act, topicKey := h.answerConversational(r, p, access, actx)
+	return "general", ans, act, topicKey, nil
 }
 
 func matchOperationalIntent(q string) string {
@@ -515,12 +548,19 @@ func plural(n int, one, many string) string {
 // the raw question (to recover the announcement text), an uploaded image
 // file_key, and the count of pre-parsed price-list rows.
 type actionContext struct {
-	question       string
-	imageKey       string
-	imageName      string
-	importRowCount int
-	importHeaders  []string
-	lastTopicKey   string
+	question          string
+	imageKey          string
+	imageName         string
+	importRowCount    int
+	importHeaders     []string
+	sessionID         string
+	currentPath       string
+	history           []chatHistoryTurn
+	lastTopicKey      string
+	lastIntent        string
+	lastDraftEndpoint string
+	lastDraftTitle    string
+	lastDraftMessage  string
 }
 
 // extractAnnouncementText removes the trigger phrase ("add announcement:",

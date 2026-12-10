@@ -123,3 +123,26 @@ func TestOrdersManualAndFollowUpContext(t *testing.T) {
 		t.Fatal("Orders & Payments manual missing concrete usage instructions")
 	}
 }
+
+func TestConversationalGreetingAndPostDrafting(t *testing.T) {
+	if !isGreetingMessage("hi") || !isGreetingMessage("Hello!") {
+		t.Fatal("expected casual greeting match")
+	}
+	if isGreetingMessage("hi all welcome to saportal") {
+		t.Fatal("did not expect full announcement body to match greeting")
+	}
+	if !isAnnouncementDraftIntent("create post hi all welocome to Saportal", actionContext{}) {
+		t.Fatal("expected 'create post ...' to route to announcement drafting")
+	}
+	if !isAnnouncementDraftIntent("make it as more greetablle", actionContext{lastIntent: "create_announcement"}) {
+		t.Fatal("expected follow-up refinement to keep announcement draft active")
+	}
+	title, body, _ := cleanAnnouncementBodyFallback("Add announcement : wlecome all to saportal correct the spelling add some desisign")
+	lowBody := strings.ToLower(body)
+	if strings.Contains(lowBody, "add announcement") || strings.Contains(lowBody, "correct the spelling") || strings.Contains(lowBody, "desisign") {
+		t.Fatalf("expected instruction words stripped cleanly, got title=%q body=%q", title, body)
+	}
+	if !strings.Contains(body, "Welcome") || !strings.Contains(body, "SA Portal") {
+		t.Fatalf("expected spelling correction + SA Portal capitalization, got %q", body)
+	}
+}
