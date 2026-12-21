@@ -50,7 +50,7 @@ var bulkSpecs = []bulkEntitySpec{
 		Title:       "Customers",
 		ModuleKey:   "organizations",
 		Feature:     "sales",
-		PermKey:     "internal_divisions.create",
+		MinRoles:    []services.Role{services.RoleHRAdmin, services.RoleMD, services.RoleManager, services.RoleLead},
 		Endpoint:    "/api/v1/organizations",
 		Href:        "/organizations",
 		Aliases:     []string{"customer", "customers", "client company", "accounts master"},
@@ -371,14 +371,15 @@ func (h *Handler) answerAction(r *http.Request, intent string, p services.Princi
 			return "", nil, services.Forbidden("leads are not enabled for your role or workspace")
 		}
 		name := extractEntityName(actx.question)
-		return "Complete the lead details below and submit to register the prospect in CRM Leads.", map[string]any{
+		return "Select a company from Customer Master (or enter a new prospect company name) and submit to register the lead in CRM.", map[string]any{
 			"type":            "form",
 			"title":           "Create Sales Lead",
 			"endpoint":        "/api/v1/leads",
 			"method":          "POST",
 			"success_message": "Lead created in CRM.",
 			"fields": []map[string]any{
-				{"name": "company_name", "label": "Company name", "type": "text", "required": true, "value": name},
+				{"name": "customer_org_id", "label": "Customer Master", "type": "select", "options_endpoint": "/api/v1/organizations?kind=customer", "option_label": "name", "option_value": "id"},
+				{"name": "company_name", "label": "Or new prospect company", "type": "text", "value": name},
 				{"name": "contact_name", "label": "Contact person", "type": "text"},
 				{"name": "email", "label": "Email", "type": "text"},
 				{"name": "phone", "label": "Phone", "type": "text"},
@@ -415,8 +416,10 @@ func (h *Handler) answerAction(r *http.Request, intent string, p services.Princi
 		}, nil
 
 	case "create_customer":
-		if !access.allowed(p, "sales", "organizations") || !h.hasPermission(r, p, "internal_divisions.create") {
-			return "", nil, services.Forbidden("creating customers requires internal_divisions.create permission")
+		canCreateCust := roleInList(p.Role, services.RoleHRAdmin, services.RoleMD, services.RoleManager, services.RoleLead) ||
+			h.hasPermission(r, p, "internal_divisions.create")
+		if !access.allowed(p, "sales", "organizations") || !canCreateCust {
+			return "", nil, services.Forbidden("creating customers requires a sales management role or Customer Master access")
 		}
 		name := extractEntityName(actx.question)
 		return "Fill in the customer organization details below to add a new CRM account.", map[string]any{

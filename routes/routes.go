@@ -28,6 +28,7 @@ func New(h *handler.Handler, jwtm *services.Manager) http.Handler {
 	mux.Handle("POST /api/v1/ai/dashboards/generate", authed(http.HandlerFunc(h.GenerateDashboard)))
 	mux.Handle("POST /api/v1/ai/master-imports/extract", authed(http.HandlerFunc(h.ExtractMasterImport)))
 	mux.Handle("POST /api/v1/ai/expenses/receipt-extract", authed(http.HandlerFunc(h.ExtractExpenseReceipt)))
+	mux.Handle("POST /api/v1/ai/leads/visiting-card-extract", authed(http.HandlerFunc(h.ExtractVisitingCard)))
 	mux.Handle("GET /api/v1/ai/provider", authed(
 		RequireRole(services.RoleHRAdmin)(http.HandlerFunc(h.GetAIProvider))))
 	mux.Handle("PUT /api/v1/ai/provider", authed(

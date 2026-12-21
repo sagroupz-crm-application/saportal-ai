@@ -28,8 +28,7 @@ WITH scope_users AS (
   SELECT u.id FROM users u WHERE
     (NULLIF($2,'') IS NOT NULL AND u.id = NULLIF($2,'')::uuid)
     OR (NULLIF($3,'') IS NOT NULL AND (u.id = NULLIF($3,'')::uuid OR u.manager_id = NULLIF($3,'')::uuid))
-    OR (NULLIF($4,'') IS NOT NULL AND (u.id = NULLIF($4,'')::uuid OR u.manager_id = NULLIF($4,'')::uuid
-        OR u.manager_id IN (SELECT id FROM users WHERE manager_id = NULLIF($4,'')::uuid)))
+    OR (NULLIF($4,'') IS NOT NULL AND user_in_reporting_tree(u.id, NULLIF($4,'')::uuid))
 )`
 
 const salesScopeCTE = scopeUsersCTE + `,
@@ -39,9 +38,7 @@ scoped AS (
   WHERE EXISTS(SELECT 1 FROM organizations po
                WHERE po.id=pr.org_id AND po.workspace_id=client_workspace_id($1))
     AND ( ($2::text = '' AND $3::text = '' AND $4::text = '')
-          OR pr.salesperson_id IN (SELECT id FROM scope_users)
-          OR pr.lead_source_user_id IN (SELECT id FROM scope_users)
-          OR pr.created_by IN (SELECT id FROM scope_users)
+          OR COALESCE(pr.salesperson_id, pr.lead_source_user_id, pr.created_by) IN (SELECT id FROM scope_users)
           OR EXISTS (SELECT 1 FROM project_members pm
                      WHERE pm.project_id = pr.id
                        AND pm.user_id IN (SELECT id FROM scope_users)) )
@@ -49,18 +46,22 @@ scoped AS (
 
 func (h *Handler) resolveDataScope(r *http.Request, p services.Principal, userID, leadID, managerID string) (dataScope, error) {
 	me := p.UserID.String()
+	var scopeMode string
+	if err := h.DB.QueryRow(r.Context(), `SELECT resolve_user_data_scope($1, 'sales_dashboard')`, p.UserID).Scan(&scopeMode); err != nil {
+		return dataScope{}, err
+	}
 	member := func(uid, condition string) (bool, error) {
 		var ok bool
 		err := h.DB.QueryRow(r.Context(),
-			"SELECT EXISTS(SELECT 1 FROM users WHERE id::text = $1 AND "+condition+")", uid, me).Scan(&ok)
+			"SELECT EXISTS(SELECT 1 FROM users WHERE id::text = $1 AND ($2::text IS NOT NULL) AND ("+condition+"))", uid, me).Scan(&ok)
 		return ok, err
 	}
-	switch p.Role {
-	case services.RoleSuperAdmin, services.RoleHRAdmin, services.RoleMD:
+	switch scopeMode {
+	case "all":
 		return dataScope{UserID: userID, LeadID: leadID, ManagerID: managerID}, nil
-	case services.RoleManager:
+	case "subtree":
 		if userID != "" {
-			ok, err := member(userID, "(id::text = $2 OR manager_id::text = $2 OR manager_id IN (SELECT id FROM users WHERE manager_id::text = $2))")
+			ok, err := member(userID, "user_in_reporting_tree(id, $2::uuid)")
 			if err != nil {
 				return dataScope{}, err
 			}
@@ -69,7 +70,7 @@ func (h *Handler) resolveDataScope(r *http.Request, p services.Principal, userID
 			}
 		}
 		if leadID != "" {
-			ok, err := member(leadID, "manager_id::text = $2")
+			ok, err := member(leadID, "user_in_reporting_tree(id, $2::uuid)")
 			if err != nil {
 				return dataScope{}, err
 			}
@@ -78,7 +79,7 @@ func (h *Handler) resolveDataScope(r *http.Request, p services.Principal, userID
 			}
 		}
 		return dataScope{ManagerID: me}, nil
-	case services.RoleLead:
+	case "direct_reports":
 		if userID != "" {
 			ok, err := member(userID, "(id::text = $2 OR manager_id::text = $2)")
 			if err != nil {
