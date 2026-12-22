@@ -174,14 +174,19 @@ func (h *Handler) QuotaForecast(w http.ResponseWriter, r *http.Request) {
 	}
 
 	periodStart := time.Date(time.Now().Year(), time.Now().Month()+1, 1, 0, 0, 0, 0, time.Now().Location())
+	fyStartYear := periodStart.Year()
+	if periodStart.Month() < time.April {
+		fyStartYear--
+	}
+	fyLabel := fmt.Sprintf("%d-%02d", fyStartYear, (fyStartYear+1)%100)
 	var existingTarget *float64
 	var targetTotal float64
 	var targetCount int
 	if err := h.DB.QueryRow(r.Context(), scopeUsersCTE+`
-		SELECT COALESCE(sum(t.target_amount),0), count(*) FROM targets t
-		WHERE org_in_subtree(t.org_id,$1) AND t.period_start = $5::date
+		SELECT COALESCE(sum(t.annual_amount / 12.0),0), count(*) FROM sales_targets t
+		WHERE t.is_active AND t.workspace_id = client_workspace_id($1) AND t.fy_year = $5
 		  AND (($2='' AND $3='' AND $4='') OR t.user_id IN (SELECT id FROM scope_users))`,
-		append(args, periodStart)...).Scan(&targetTotal, &targetCount); err != nil {
+		append(args, fyLabel)...).Scan(&targetTotal, &targetCount); err != nil {
 		services.Error(w, r, err)
 		return
 	}
